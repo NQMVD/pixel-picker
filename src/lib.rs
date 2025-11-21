@@ -9,7 +9,8 @@ use eframe::egui::epaint::{Color32, ColorImage};
 use eframe::egui::{
     Align, Align2, Layout, Margin, PointerButton, Pos2, Rect, Sense, Vec2, menu, pos2, vec2,
 };
-use image::ImageFormat;
+use image::{ImageFormat, Rgba, RgbaImage};
+use std::io::Cursor;
 
 const MAX_SWATCHES: usize = 12;
 
@@ -29,6 +30,9 @@ pub struct PixelPickerApp {
     last_error: Option<String>,
     texture_version: u64,
     loading: bool,
+    tile_horizontally: bool,
+    tile_vertically: bool,
+    original_image: Option<(DecodedImage, Option<String>)>,
 }
 
 struct ImageState {
@@ -93,6 +97,9 @@ impl PixelPickerApp {
             last_error: None,
             texture_version: 0,
             loading: false,
+            tile_horizontally: false,
+            tile_vertically: false,
+            original_image: None,
         }
     }
 
@@ -188,22 +195,68 @@ impl PixelPickerApp {
     }
 
     fn set_image(&mut self, decoded: DecodedImage, name: Option<String>, ctx: &egui::Context) {
-        self.texture_version += 1;
-        let texture_id = format!("pixel-picker-image-{}", self.texture_version);
-        let texture = ctx.load_texture(
-            &texture_id,
-            decoded.color_image.clone(),
-            egui::TextureOptions::NEAREST,
-        );
-
-        self.image = Some(ImageState {
-            size: decoded.dim,
-            color_image: decoded.color_image,
-            texture,
-            name,
-            format: decoded.format_label,
-        });
+        self.original_image = Some((decoded.clone(), name.clone()));
+        self.tile_horizontally = false;
+        self.tile_vertically = false;
+        self.update_displayed_image(ctx);
         self.reset_pan_zoom();
+    }
+
+    fn update_displayed_image(&mut self, ctx: &egui::Context) {
+        if let Some((decoded, name)) = &self.original_image {
+            let width = decoded.dim[0];
+            let height = decoded.dim[1];
+            
+            let new_width = if self.tile_horizontally { width * 2 } else { width };
+            let new_height = if self.tile_vertically { height * 2 } else { height };
+
+            let mut new_pixels = vec![Color32::BLACK; new_width * new_height];
+
+            for y in 0..height {
+                for x in 0..width {
+                    let pixel = decoded.color_image.pixels[y * width + x];
+                    
+                    // Top-Left (Original)
+                    new_pixels[y * new_width + x] = pixel;
+
+                    // Top-Right (Horizontal Mirror)
+                    if self.tile_horizontally {
+                        new_pixels[y * new_width + (new_width - 1 - x)] = pixel;
+                    }
+
+                    // Bottom-Left (Vertical Mirror)
+                    if self.tile_vertically {
+                        new_pixels[(new_height - 1 - y) * new_width + x] = pixel;
+                    }
+
+                    // Bottom-Right (Both)
+                    if self.tile_horizontally && self.tile_vertically {
+                        new_pixels[(new_height - 1 - y) * new_width + (new_width - 1 - x)] = pixel;
+                    }
+                }
+            }
+
+            let new_color_image = ColorImage {
+                size: [new_width, new_height],
+                pixels: new_pixels,
+            };
+
+            self.texture_version += 1;
+            let texture_id = format!("pixel-picker-image-{}", self.texture_version);
+            let texture = ctx.load_texture(
+                &texture_id,
+                new_color_image.clone(),
+                egui::TextureOptions::NEAREST,
+            );
+
+            self.image = Some(ImageState {
+                size: [new_width, new_height],
+                color_image: new_color_image,
+                texture,
+                name: name.clone(),
+                format: decoded.format_label.clone(),
+            });
+        }
     }
 
     fn capture_inputs(&mut self, ctx: &egui::Context) {
@@ -386,6 +439,28 @@ impl PixelPickerApp {
 
         if ui.button("Clear swatches").clicked() {
             self.recent_swatches.clear();
+        }
+
+        if self.image.is_some() {
+            ui.separator();
+            ui.label("Image Modifiers");
+            
+            if ui.button("Invert Colors").clicked() {
+                self.invert_image(ui.ctx());
+            }
+
+            ui.label("Tiling");
+            if ui.checkbox(&mut self.tile_horizontally, "Tile Horizontally").changed() {
+                self.update_displayed_image(ui.ctx());
+            }
+            if ui.checkbox(&mut self.tile_vertically, "Tile Vertically").changed() {
+                self.update_displayed_image(ui.ctx());
+            }
+
+            ui.separator();
+            if ui.button("Save Image").clicked() {
+                self.save_image();
+            }
         }
     }
 
@@ -590,6 +665,94 @@ impl PixelPickerApp {
             crate::web::request_file_dialog();
         }
     }
+
+    fn invert_image(&mut self, ctx: &egui::Context) {
+        if let Some((decoded, _)) = &mut self.original_image {
+            let mut new_pixels = decoded.color_image.pixels.clone();
+            for pixel in &mut new_pixels {
+                let r = 255 - pixel.r();
+                let g = 255 - pixel.g();
+                let b = 255 - pixel.b();
+                *pixel = Color32::from_rgba_premultiplied(r, g, b, pixel.a());
+            }
+            decoded.color_image.pixels = new_pixels;
+            self.update_displayed_image(ctx);
+        }
+    }
+
+
+
+    fn save_image(&mut self) {
+        if let Some(image_state) = &self.image {
+            let width = image_state.size[0] as u32;
+            let height = image_state.size[1] as u32;
+            
+            let mut img_buffer: RgbaImage = RgbaImage::new(width, height);
+            for (i, pixel) in image_state.color_image.pixels.iter().enumerate() {
+                let x = (i % image_state.size[0]) as u32;
+                let y = (i / image_state.size[0]) as u32;
+                img_buffer.put_pixel(x, y, Rgba([pixel.r(), pixel.g(), pixel.b(), pixel.a()]));
+            }
+
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut cursor = Cursor::new(&mut bytes);
+            if let Err(e) = img_buffer.write_to(&mut cursor, image::ImageFormat::Png) {
+                self.last_error = Some(format!("Failed to encode image: {}", e));
+                return;
+            }
+
+            let filename = if let Some(name) = &image_state.name {
+                format!("modified_{}", name)
+            } else {
+                "modified_image.png".to_string()
+            };
+
+            #[cfg(target_arch = "wasm32")]
+            {
+                download_file(&filename, &bytes);
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let path = rfd::FileDialog::new()
+                    .set_file_name(&filename)
+                    .save_file();
+                
+                if let Some(path) = path {
+                    if let Err(e) = std::fs::write(path, bytes) {
+                        self.last_error = Some(format!("Failed to save file: {}", e));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn download_file(filename: &str, bytes: &[u8]) {
+    use wasm_bindgen::JsCast;
+    use web_sys::{Blob, Url, HtmlAnchorElement};
+
+    let window = web_sys::window().unwrap();
+    let document = window.document().unwrap();
+    let body = document.body().unwrap();
+
+    let uint8arr = js_sys::Uint8Array::from(bytes);
+    let array = js_sys::Array::new();
+    array.push(&uint8arr.buffer());
+
+    let blob = Blob::new_with_u8_array_sequence(&array).unwrap();
+    let url = Url::create_object_url_with_blob(&blob).unwrap();
+
+    let a = document.create_element("a").unwrap().dyn_into::<HtmlAnchorElement>().unwrap();
+    a.set_href(&url);
+    a.set_download(filename);
+    a.style().set_property("display", "none").unwrap();
+    
+    body.append_child(&a).unwrap();
+    a.click();
+    body.remove_child(&a).unwrap();
+    Url::revoke_object_url(&url).unwrap();
 }
 
 impl eframe::App for PixelPickerApp {
@@ -614,7 +777,9 @@ impl eframe::App for PixelPickerApp {
                     .inner_margin(Margin::symmetric(20.0, 20.0)),
             )
             .show(ctx, |ui| {
-                self.render_inspector(ui);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.render_inspector(ui);
+                });
             });
 
         egui::CentralPanel::default()
@@ -641,6 +806,9 @@ impl eframe::App for PixelPickerApp {
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {}
 }
 
+
+
+#[derive(Clone)]
 struct DecodedImage {
     color_image: ColorImage,
     dim: [usize; 2],

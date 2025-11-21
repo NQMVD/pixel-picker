@@ -1,5 +1,5 @@
 /target
-/dist
 /pkg
 /wasm-pack.log
 .DS_Store
+dist
