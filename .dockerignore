@@ -1,0 +1,7 @@
+target
+dist
+pkg
+.git
+.DS_Store
+profile.json.gz
+*.png
